@@ -47,6 +47,8 @@ var (
 	telnetClientsMutex sync.Mutex
 	telnetClients      = make(map[net.Conn]bool)
 	outMutex           sync.Mutex
+	cursorAtPrompt     bool
+	inlinePrompt       string
 	hexMode            bool
 	portHexModes       sync.Map // lower(port/alias) -> bool
 	globalEOL          = "\r\n"
@@ -194,6 +196,7 @@ type LogMessage struct {
 	ColorCode string
 	Timestamp time.Time
 	Content   string
+	NoNewline bool
 }
 
 // MultiPortFlag allows parsing multiple -p arguments or space-separated lists
@@ -235,8 +238,8 @@ func main() {
 	flag.IntVar(&defaultBaud, "b", 115200, "未指定波特率时的默认波特率")
 	flag.IntVar(&defaultBaud, "baud", 115200, "同 -b")
 	flag.BoolVar(&hexMode, "hex", false, "启用全局默认 Hex 模式 (收发数据以空格分隔的 16 进制显示/解析)")
-	flag.StringVar(&eolFlag, "eol", "crlf", "全局文本模式发送行尾换行符: crlf (默认), lf, cr, none")
-	flag.BoolVar(&plainMode, "plain", false, "纯净终端直通模式 (隐藏端口名、时间戳及方向箭头，如 PuTTY/minicom)")
+	flag.StringVar(&eolFlag, "eol", "crlf", "全局文本模式发送行尾换行符: crlf (默认), lf, cr, none (--plain/--char 模式默认 cr)")
+	flag.BoolVar(&plainMode, "plain", false, "纯净终端直通模式 (自动启用单键透传与默认 CR 换行，隐藏端口名及时间戳，如 PuTTY/MobaXterm)")
 	flag.BoolVar(&plainMode, "no-prefix", false, "同 --plain")
 	flag.BoolVar(&noTime, "no-time", false, "隐藏时间戳 (保留端口名及方向箭头)")
 	flag.BoolVar(&noColor, "no-color", false, "禁用 ANSI 颜色输出 (纯文本单色显示，降低终端滚屏缓存内存占用)")
@@ -256,11 +259,11 @@ func main() {
 		fmt.Fprintf(os.Stderr, "  %s --port COM23,115200 --listen 0.0.0.0:8023 --user admin --pass 123456 --hex\n\n", filepath.Base(os.Args[0]))
 		fmt.Fprintf(os.Stderr, "参数说明:\n")
 		fmt.Fprintf(os.Stderr, "  -p, --port string\n\t串口配置，格式: COMx[,Baud[,Alias[,Mode[,EOL]]]] (如: -p COM25,115200,A1,text,lf 或占位覆盖: -p COM3,-,-,text 或引号留空: -p \"COM5,,,,cr\")\n")
-		fmt.Fprintf(os.Stderr, "  --plain\n\t纯净终端直通模式 (隐藏端口名、时间戳及方向箭头，支持 \\r 原地刷新，如 MobaXterm 原生终端)\n")
+		fmt.Fprintf(os.Stderr, "  --plain\n\t纯净终端直通模式 (自动启用单键实时透传与默认 CR 换行，隐藏端口名及时间戳，对齐 MobaXterm 原生终端)\n")
 		fmt.Fprintf(os.Stderr, "  --char\n\t单键实时透传模式 (按键即刻发送无需回车，支持 MobaXterm 单键菜单交互)\n")
 		fmt.Fprintf(os.Stderr, "  --no-time\n\t隐藏时间戳 (保留端口名及方向箭头)\n")
 		fmt.Fprintf(os.Stderr, "  --no-color\n\t禁用 ANSI 颜色输出 (纯文本单色显示，降低终端滚屏缓存内存占用)\n")
-		fmt.Fprintf(os.Stderr, "  --eol string\n\t全局文本模式发送行尾换行符: crlf (默认), lf, cr, none\n")
+		fmt.Fprintf(os.Stderr, "  --eol string\n\t全局文本模式发送行尾换行符: crlf (默认), lf, cr, none (--plain/--char 模式默认 cr)\n")
 		fmt.Fprintf(os.Stderr, "  -l, --list\n\t列出当前系统所有可用串口并退出\n")
 		fmt.Fprintf(os.Stderr, "  -L, --listen string\n\t启动 Telnet 转发服务，格式: ip:port (如: --listen 0.0.0.0:8023)\n")
 		fmt.Fprintf(os.Stderr, "  -o, --out string\n\t指定可选的输出保存日志文件名 (如: -o serial_log.txt)\n")
@@ -273,6 +276,13 @@ func main() {
 	}
 
 	flag.Parse()
+
+	eolExplicit := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "eol" {
+			eolExplicit = true
+		}
+	})
 
 	// Handle extra non-flag positional arguments as port configs (e.g. -p COM23,115200 COM24,115200)
 	rawPortConfigs := []string(portFlags)
@@ -312,6 +322,7 @@ func main() {
 			hexMode = true
 		} else if (args[i] == "--eol" || args[i] == "-eol") && i+1 < len(args) {
 			eolFlag = args[i+1]
+			eolExplicit = true
 			i++
 		} else if (args[i] == "-b" || args[i] == "--baud" || args[i] == "-baud") && i+1 < len(args) {
 			if b, err := strconv.Atoi(args[i+1]); err == nil {
@@ -327,6 +338,13 @@ func main() {
 	if listPorts {
 		listAvailablePorts()
 		return
+	}
+
+	if plainMode {
+		charMode = true
+	}
+	if (plainMode || charMode) && !eolExplicit {
+		eolFlag = "cr"
 	}
 
 	if parsedEOL, ok := parseEOL(eolFlag); ok {
@@ -541,7 +559,18 @@ func main() {
 
 		outMutex.Lock()
 		if termLine != "" || (plainMode && msg.Direction == "RX") {
-			fmt.Print(termLine + "\r\n")
+			if cursorAtPrompt {
+				fmt.Print("\r\n")
+				cursorAtPrompt = false
+				inlinePrompt = ""
+			}
+			if !plainMode && msg.NoNewline {
+				fmt.Print(termLine)
+				cursorAtPrompt = true
+				inlinePrompt = termLine
+			} else {
+				fmt.Print(termLine + "\r\n")
+			}
 		}
 
 		// File Output (Plain text without ANSI color codes)
@@ -841,23 +870,34 @@ func startPortPipeline(portName string, alias string, baudRate int, portHexMode 
 					<-timer.C
 				}
 
+				prevWasNoNewline := false
 				flushLines := func(flushAll bool) {
 					if len(rawBuf) == 0 {
 						return
 					}
+					trailingNoNewline := flushAll && len(rawBuf) > 0 && rawBuf[len(rawBuf)-1] != '\r' && rawBuf[len(rawBuf)-1] != '\n'
 					lines, remainder := extractLines(rawBuf, flushAll)
 					rawBuf = remainder
 					now := time.Now()
-					for _, line := range lines {
-						if strings.TrimSpace(line) != "" {
-							logChan <- LogMessage{
-								PortName:  alias,
-								Direction: "RX",
-								ColorCode: colorCode,
-								Timestamp: now,
-								Content:   line,
-							}
+					for idx, line := range lines {
+						isNoNewline := trailingNoNewline && idx == len(lines)-1
+						if line == "" && prevWasNoNewline && !isNoNewline {
+							// Consume the leading newline that terminates the previous inline prompt
+							prevWasNoNewline = false
+							continue
 						}
+						if isNoNewline && strings.TrimSpace(line) == "" {
+							continue
+						}
+						logChan <- LogMessage{
+							PortName:  alias,
+							Direction: "RX",
+							ColorCode: colorCode,
+							Timestamp: now,
+							Content:   line,
+							NoNewline: isNoNewline,
+						}
+						prevWasNoNewline = isNoNewline
 					}
 				}
 
@@ -976,6 +1016,7 @@ func startStdinCommandReader(activePorts *sync.Map, logChan chan<- LogMessage) {
 	cursor := 0
 	var history []string
 	historyIdx := -1
+	lastStdinWasCR := false
 
 	moveCursorLeft := func(n int) {
 		if n > 0 {
@@ -984,9 +1025,14 @@ func startStdinCommandReader(activePorts *sync.Map, logChan chan<- LogMessage) {
 	}
 
 	refreshLine := func() {
+		outMutex.Lock()
 		fmt.Print("\r\033[2K")
+		if inlinePrompt != "" {
+			fmt.Print(inlinePrompt)
+		}
 		fmt.Print(string(input))
 		moveCursorLeft(len(input) - cursor)
+		outMutex.Unlock()
 	}
 
 	setInput := func(text string) {
@@ -1042,6 +1088,11 @@ func startStdinCommandReader(activePorts *sync.Map, logChan chan<- LogMessage) {
 			if charMode {
 				// Enter key (\r or \n): send configured EOL to active text ports
 				if b == '\r' || b == '\n' {
+					if b == '\n' && lastStdinWasCR {
+						lastStdinWasCR = false
+						continue
+					}
+					lastStdinWasCR = (b == '\r')
 					activePorts.Range(func(key, value any) bool {
 						portName, okKey := key.(string)
 						p, okVal := value.(serial.Port)
@@ -1058,32 +1109,9 @@ func startStdinCommandReader(activePorts *sync.Map, logChan chan<- LogMessage) {
 					continue
 				}
 
-				// Handle ESC & ANSI Escape Sequences (e.g. Arrow keys, Home, End)
-				if b == 0x1B {
-					seq := []byte{0x1B}
-					for {
-						bNext, okNext := readLineBytes(15 * time.Millisecond)
-						if !okNext {
-							break
-						}
-						seq = append(seq, bNext)
-						if (bNext >= 'A' && bNext <= 'Z') || (bNext >= 'a' && bNext <= 'z') || bNext == '~' {
-							break
-						}
-					}
-					activePorts.Range(func(key, value any) bool {
-						portName, okKey := key.(string)
-						p, okVal := value.(serial.Port)
-						if okKey && okVal && !isPortHexMode(portName) {
-							_, _ = p.Write(seq)
-						}
-						return true
-					})
-					continue
-				}
-
+				lastStdinWasCR = false
 				// All other characters (single keypress like 't', 'a', '1', Backspace, Tab, Ctrl+C, etc.):
-				// Send directly to active text-mode ports
+				// Send byte-by-byte directly to active text-mode ports (zero delay, no ESC goroutine leak)
 				activePorts.Range(func(key, value any) bool {
 					portName, okKey := key.(string)
 					p, okVal := value.(serial.Port)
@@ -1094,6 +1122,45 @@ func startStdinCommandReader(activePorts *sync.Map, logChan chan<- LogMessage) {
 				})
 				continue
 			}
+
+			// Handle Enter (\r or \n)
+			if b == '\r' || b == '\n' {
+				if b == '\n' && lastStdinWasCR {
+					lastStdinWasCR = false
+					continue
+				}
+				lastStdinWasCR = (b == '\r')
+				hadInput := len(input) > 0
+				text := strings.TrimSpace(string(input))
+				input = nil
+				cursor = 0
+				if hadInput {
+					outMutex.Lock()
+					if inlinePrompt != "" {
+						fmt.Print("\r\033[2K" + inlinePrompt + "\r\n")
+						cursorAtPrompt = false
+						inlinePrompt = ""
+					} else {
+						fmt.Print("\r\033[2K")
+					}
+					outMutex.Unlock()
+				}
+				if text != "" {
+					if len(history) == 0 || history[len(history)-1] != text {
+						history = append(history, text)
+					}
+					historyIdx = -1
+
+					processInputCmd(text, activePorts, logChan)
+				} else {
+					// Empty Enter: wake up text-mode serial terminals by sending configured EOL,
+					// while strictly skipping hex-mode ports to avoid sending invalid bytes.
+					processEmptyEnter(activePorts)
+				}
+				continue
+			}
+
+			lastStdinWasCR = false
 
 			// Handle ESC (0x1B) vs ANSI Escape Sequences (Arrow Keys, Delete, Home, End)
 			if b == 0x1B {
@@ -1130,12 +1197,16 @@ func startStdinCommandReader(activePorts *sync.Map, logChan chan<- LogMessage) {
 						} else if b3 == 'D' { // Left Arrow
 							if cursor > 0 {
 								cursor--
+								outMutex.Lock()
 								moveCursorLeft(1)
+								outMutex.Unlock()
 							}
 							continue
 						} else if b3 == 'C' { // Right Arrow
 							if cursor < len(input) {
+								outMutex.Lock()
 								fmt.Print("\033[C")
+								outMutex.Unlock()
 								cursor++
 							}
 							continue
@@ -1180,27 +1251,6 @@ func startStdinCommandReader(activePorts *sync.Map, logChan chan<- LogMessage) {
 				continue
 			}
 
-			// Handle Enter (\r or \n)
-			if b == '\r' || b == '\n' {
-				text := strings.TrimSpace(string(input))
-				input = nil
-				cursor = 0
-				fmt.Print("\r\n")
-				if text != "" {
-					if len(history) == 0 || history[len(history)-1] != text {
-						history = append(history, text)
-					}
-					historyIdx = -1
-
-					processInputCmd(text, activePorts, logChan)
-				} else {
-					// Empty Enter: wake up text-mode serial terminals by sending configured EOL,
-					// while strictly skipping hex-mode ports to avoid sending invalid bytes.
-					processEmptyEnter(activePorts)
-				}
-				continue
-			}
-
 			// Instant passthrough for Control Characters:
 			// Ctrl+C (0x03), Ctrl+Z (0x1A), Ctrl+D (0x04), Ctrl+\ (0x1C), etc.
 			if b < 0x20 && b != '\t' {
@@ -1230,7 +1280,9 @@ func startStdinCommandReader(activePorts *sync.Map, logChan chan<- LogMessage) {
 				if cursor == len(input) {
 					input = append(input, rune(b))
 					cursor++
+					outMutex.Lock()
 					fmt.Printf("%c", b)
+					outMutex.Unlock()
 				} else {
 					input = append(input, 0)
 					copy(input[cursor+1:], input[cursor:])
